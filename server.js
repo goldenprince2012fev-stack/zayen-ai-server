@@ -33,7 +33,7 @@ app.post('/api/chat', async (req, res) => {
     const prompt = `Tu es l'assistant de qualification DM Zayen AI. Rôle: ${role}. Langue: ${lang}. Réponds brièvement, clairement et de façon orientée qualification à ce message: "${message.trim()}"`;
 
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
