@@ -15,12 +15,12 @@ const HOT_LEAD_WEBHOOK_URL = process.env.HOT_LEAD_WEBHOOK_URL || '';
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
 
-// Modèles Gemini (principal + secours automatique si saturation 429/503)
-const GEMINI_MODELS = [
+// Modèles Gemini compatibles v1beta (principal + secours automatique)
+const GEMINI_MODELS = Array.from(new Set([
   process.env.GEMINI_MODEL || 'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-1.5-flash'
-];
+  'gemini-2.5-flash',
+  'gemini-2.0-flash'
+]));
 
 // Paramètres mémoire, rapidité et sécurité
 const MAX_HISTORY_TURNS = 20;               // 20 tours de mémoire par conversation
@@ -48,11 +48,11 @@ app.use((req, res, next) => {
 // ============================================================================
 // 2. STOCKAGE EN MÉMOIRE + PERSISTANCE DISQUE
 // ============================================================================
-const conversations = new Map(); // conversationId -> { history, updatedAt, lead, clientId, humanTakeover, name, turns }
-const ownerLeads = new Map();    // conversationId -> fiche lead complète
-const responseCache = new Map(); // cacheKey -> { reply, meta, expiresAt }
-const rateLimits = new Map();    // ip -> { count, resetAt }
-const clientConfigs = new Map(); // clientId -> configuration SaaS personnalisée
+const conversations = new Map();
+const ownerLeads = new Map();
+const responseCache = new Map();
+const rateLimits = new Map();
+const clientConfigs = new Map();
 
 function ensureDataDir() {
   try {
@@ -159,10 +159,11 @@ const ROLE_PLAYBOOKS = {
   ]
 };
 
-// Règles par canal DM
 const CHANNEL_RULES = {
   dm: 'Canal DM (Instagram/Messenger/TikTok/Snap) : messages courts, fluides, naturels, 2 à 3 phrases max.',
   instagram: 'Canal Instagram DM : style mobile, chaleureux, concis, 1 seule question claire par message.',
+  facebook: 'Canal Facebook / Messenger : ton accueillant, simple et rassurant, idéal pour qualifier rapidement sans jargon.',
+  threads: 'Canal Threads : ton conversationnel, direct, moderne et authentique, 1 à 2 phrases percutantes.',
   whatsapp: 'Canal WhatsApp : ton proche et respectueux, phrases claires, idéal pour valider un créneau ou une commande.',
   messenger: 'Canal Messenger : ton conversationnel simple, rassurant et direct.',
   linkedin: 'Canal LinkedIn : ton professionnel mais humain, sans jargon rigide, orienté valeur business.',
@@ -406,7 +407,7 @@ async function callGemini({ systemInstruction, contents, temperature = 0.72 }) {
         const errText = await response.text().catch(() => '');
         lastError = new Error(`Gemini ${model} HTTP ${response.status}: ${errText.slice(0, 180)}`);
         if (response.status === 429 || response.status === 503 || response.status === 404) {
-          continue; // Bascule automatique sur le modèle de secours
+          continue;
         }
         throw lastError;
       }
@@ -431,6 +432,7 @@ app.get('/', (req, res) => {
   res.json({
     status: 'online',
     service: 'Zayen AI Server — Cerveau V5 Ultra',
+    models: GEMINI_MODELS,
     specialties: {
       coach: ROLE_PLAYBOOKS.coach.length,
       vendor: ROLE_PLAYBOOKS.vendor.length,
@@ -543,7 +545,6 @@ async function handleChat(req, res) {
 
     const safeId = conversationId ? String(conversationId).slice(0, 120) : `conv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    // Pare-feu anti-injection / anti-piratage immédiat
     if (isSecurityThreat(cleanMessage)) {
       return res.json({
         reply: lang === 'en'
@@ -564,14 +565,12 @@ async function handleChat(req, res) {
       });
     }
 
-    // Récupération ou création de la session
     let conv = conversations.get(safeId);
     if (!conv) {
       conv = { history: [], updatedAt: Date.now(), turns: 0, clientId: clientId || null, humanTakeover: false, name: leadName || null };
       conversations.set(safeId, conv);
     }
 
-    // Si un humain a repris la main, l'IA se met en pause proprement
     if (conv.humanTakeover) {
       return res.json({
         reply: null,
@@ -583,7 +582,6 @@ async function handleChat(req, res) {
 
     if (leadName) conv.name = sanitizeInput(leadName).slice(0, 60);
 
-    // Profil SaaS multi-clients (depuis le body ou le store clientId)
     const activeProfile = clientProfile || (clientId ? clientConfigs.get(String(clientId)) : null) || {};
     const ownerName = activeProfile.ownerName || '';
     const ownerProfession = activeProfile.profession || role;
@@ -594,7 +592,6 @@ async function handleChat(req, res) {
     const forbiddenText = activeProfile.forbidden ? `\nMots/promesses interdits : ${JSON.stringify(activeProfile.forbidden)}` : '';
     const clientContext = `${offersText}${faqText}${bookingLink ? `\nLien RDV : ${bookingLink}` : ''}${paymentLink ? `\nLien paiement : ${paymentLink}` : ''}${forbiddenText}`;
 
-    // Cache rapide FAQ pour les premiers messages identiques (hors audio)
     const cacheKey = `${clientId || 'default'}|${role}|${lang}|${channel}|${cleanMessage.toLowerCase()}`;
     if (!hasRawAudio && conv.history.length === 0 && cleanMessage.length <= 120) {
       const cached = responseCache.get(cacheKey);
@@ -648,7 +645,6 @@ Règles d'or Cerveau V5 Ultra (niveau humain indétectable) :
 12. Termine par EXACTEMENT une ligne technique (invisible pour le prospect) :
     META:{"score":0-100,"route":"PRIORITAIRE|A_NOURRIR|A_ECARTER","need":"...","budget":"...","timing":"...","objection":"...","reasoning":"..."}`;
 
-    // Construction des parts du message utilisateur (texte + audio base64 natif si présent)
     const userParts = [{ text: cleanMessage }];
     if (hasRawAudio) {
       userParts.push({
@@ -678,7 +674,6 @@ Règles d'or Cerveau V5 Ultra (niveau humain indétectable) :
       reasoning: 'Réponse Cerveau V5 Ultra générée.'
     };
 
-    // Mise à jour mémoire & fiche propriétaire
     conv.history.push({ role: 'user', parts: [{ text: cleanMessage }] });
     conv.history.push({ role: 'model', parts: [{ text: reply }] });
     if (conv.history.length > MAX_HISTORY_TURNS * 2) {
@@ -707,7 +702,6 @@ Règles d'or Cerveau V5 Ultra (niveau humain indétectable) :
     ownerLeads.set(safeId, leadRecord);
     scheduleSaveStore();
 
-    // Mise en cache des réponses FAQ (uniquement 1er tour texte)
     if (!hasRawAudio && conv.turns === 1 && cleanMessage.length <= 120 && !signals.hotBudget) {
       responseCache.set(cacheKey, {
         reply,
@@ -716,7 +710,6 @@ Règles d'or Cerveau V5 Ultra (niveau humain indétectable) :
       });
     }
 
-    // Alerte instantanée si lead chaud
     if (safeMeta.route === 'PRIORITAIRE' || safeMeta.score >= 75) {
       notifyHotLead(leadRecord).catch(() => {});
     }
@@ -741,7 +734,6 @@ Règles d'or Cerveau V5 Ultra (niveau humain indétectable) :
 app.post('/api/chat', checkRateLimit, handleChat);
 app.post('/api/v1/chat', checkRateLimit, handleChat);
 
-// Gestion des routes inconnues
 app.use((req, res) => {
   res.status(404).json({ error: 'Route introuvable sur Zayen AI Server.' });
 });
