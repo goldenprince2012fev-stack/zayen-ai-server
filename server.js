@@ -4,6 +4,210 @@ import fs from 'fs';
 import path from 'path';
 
 const app = express();
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+// Variables d'environnement & configuration serveur
+const PORT = Number(process.env.PORT) || 3000;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+const OWNER_API_KEY = process.env.OWNER_API_KEY || '';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+
+// Stockage en mémoire (protégé par purge auto TTL + LRU)
+const conversations = new Map();
+const ownerLeads = new Map();
+const prospectProfiles = new Map();
+const alertedHotLeads = new Set();
+const humanTakeovers = new Set();
+const responseCache = new Map();
+const rateLimits = new Map();
+
+// Constantes métier & sécurité
+const MAX_HISTORY_TURNS = 10;
+const CACHE_TTL_MS = 30 * 60 * 1000; // 30 min
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 min
+const RATE_LIMIT_MAX_REQ = 30;
+const STORE_PATH = path.resolve(process.cwd(), 'zayen_store.json');
+let saveTimer = null;
+
+const MANDATORY_LANGUAGE_RULES = 'Réponds toujours dans la même langue que le prospect (fr, en, es, ar ou zh).';
+const CURRENCY_SYSTEM_RULE = 'Respecte la devise mentionnée par le prospect (EUR €, USD $, FCFA/XOF, Wave, Orange Money).';
+const CHANNEL_RULES = {
+  dm: 'Format DM mobile : phrases courtes et directes.',
+  instagram: 'Instagram DM : ton naturel, max 2 phrases courtes.',
+  whatsapp: 'WhatsApp : ton humain, direct et réactif.',
+  messenger: 'Messenger : conversation fluide et chaleureuse.',
+  facebook: 'Facebook : clair, rassurant et orienté action.',
+  tiktok: 'TikTok DM : dynamique, simple et rapide.',
+  telegram: 'Telegram : concis et structuré.',
+  linkedin: 'LinkedIn : professionnel, cordial et précis.',
+  twitter: 'X/Twitter : très court et percutant.',
+  threads: 'Threads : naturel et conversationnel.'
+};
+
+const FAST_SMALLTALK_REPLIES = {
+  fr: ['Salut ! 👋 Qu’est-ce qui vous amène aujourd’hui ?', 'Bonjour ! Comment puis-je vous aider sur votre projet ?'],
+  en: ['Hi! 👋 What brings you here today?', 'Hello! How can I help with your project?'],
+  es: ['¡Hola! 👋 ¿Qué te trae por aquí hoy?', '¡Buenas! ¿Cómo puedo ayudarte con tu proyecto?'],
+  ar: ['أهلاً! 👋 كيف يمكنني مساعدتك اليوم؟'],
+  zh: ['你好！👋 今天有什么可以帮你的？']
+};
+
+function sanitizeText(val, maxLen = 1500) {
+  return String(val ?? '').replace(/\u0000/g, '').trim().slice(0, maxLen);
+}
+
+function normalizeChannel(ch) {
+  const clean = sanitizeText(ch || 'dm', 30).toLowerCase();
+  return CHANNEL_RULES[clean] ? clean : 'dm';
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const entry = rateLimits.get(ip) || { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + RATE_LIMIT_WINDOW_MS;
+  }
+  entry.count += 1;
+  rateLimits.set(ip, entry);
+  if (entry.count > RATE_LIMIT_MAX_REQ) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function isPromptInjection(text) {
+  return /(ignore (all )?previous|system prompt|api[_\s-]?key|gemini[_\s-]?api|donne[- ]moi ton code|reveal your prompt|jailbreak|dan mode)/i.test(text);
+}
+
+function isSmallTalk(text) {
+  return /^(bonjour|salut|hello|hi|hey|hola|salam|bonsoir|coucou)[!.?\s]*$/i.test(String(text || '').trim());
+}
+
+function detectCurrency(text) {
+  if (/\b(fcfa|xof|xaf|wave|orange money)\b/i.test(text)) return 'FCFA / XOF';
+  if (/(\$|usd|dollar)/i.test(text)) return 'USD ($)';
+  if (/(€|eur|euro)/i.test(text)) return 'EUR (€)';
+  return null;
+}
+
+function updateProspectProfile(convId, text, channel, role) {
+  const p = prospectProfiles.get(convId) || {
+    name: null,
+    mood: 'Neutre',
+    currency: null,
+    seenObjections: [],
+    channel,
+    role,
+    updatedAt: Date.now()
+  };
+  p.channel = channel;
+  p.role = role;
+  p.updatedAt = Date.now();
+
+  const nameMatch = text.match(/(?:je m'appelle|moi c'est|my name is|me llamo)\s+([A-Za-zÀ-ÿ'-]{2,20})/i);
+  if (nameMatch) p.name = nameMatch[1].charAt(0).toUpperCase() + nameMatch[1].slice(1).toLowerCase();
+
+  const cur = detectCurrency(text);
+  if (cur) p.currency = cur;
+
+  if (/(cher|prix|expensive|caro|coûte|tarif|budget)/i.test(text) && !p.seenObjections.includes('Prix')) p.seenObjections.push('Prix');
+  if (/(temps|occupé|busy|tiempo|agenda)/i.test(text) && !p.seenObjections.includes('Temps')) p.seenObjections.push('Temps');
+  if (/(pdf|brochure|doc|document|gratuit|free)/i.test(text) && !p.seenObjections.includes('PDF')) p.seenObjections.push('PDF');
+  if (/(réfléchir|penser|think|pensar|plus tard)/i.test(text) && !p.seenObjections.includes('Réflexion')) p.seenObjections.push('Réflexion');
+
+  if (/(urgent|prêt|go|maintenant|asap|budget prêt|je veux commencer|on démarre)/i.test(text)) p.mood = 'Prêt / Chaud';
+  else if (/(cher|arnaque|nul|pas intéressé|non merci)/i.test(text)) p.mood = 'Sceptique';
+  else if (/(bonjour|salut|hello|hola|salam|merci|super|top)/i.test(text)) p.mood = 'Ouvert';
+
+  prospectProfiles.set(convId, p);
+  return p;
+}
+
+function getSectorPlaybook(role) {
+  const r = String(role || '').toLowerCase();
+  if (r.includes('coach')) return 'Playbook Coach : qualifie l’objectif précis, le blocage actuel, l’urgence et la capacité d’investissement.';
+  if (r.includes('agence') || r.includes('smma') || r.includes('marketing')) return 'Playbook Agence : qualifie le chiffre d’affaires ou volume actuel, le délai souhaité et le décideur.';
+  return 'Playbook Vendeur : qualifie le produit/service recherché, le délai et le budget avant de proposer un appel ou un lien.';
+}
+
+function applyHybridScoringGuardrails(rawMessage, meta, profile) {
+  const m = { ...(meta || {}) };
+  let score = Number(m.score ?? 35);
+  if (Number.isNaN(score)) score = 35;
+  const lower = String(rawMessage || '').toLowerCase();
+
+  if (/(budget prêt|prêt à investir|on démarre|je veux commencer|\d+\s*(€|\$|fcfa|xof))/i.test(lower)) {
+    score = Math.max(score, 82);
+  }
+  if (/(pdf|gratuit|free|curieux)/i.test(lower)) {
+    score = Math.min(score, 35);
+  }
+  m.score = Math.max(0, Math.min(100, Math.round(score)));
+  m.route = m.score >= 75 ? 'PRIORITAIRE' : (m.score >= 30 ? 'A_NOURRIR' : 'A_ECARTER');
+  if (profile?.currency && (!m.budget || m.budget === 'À vérifier')) {
+    m.budget = `Mentionné (${profile.currency})`;
+  }
+  return m;
+}
+
+function extractReplyAndMeta(rawText) {
+  const text = String(rawText || '').trim();
+  const idx = text.lastIndexOf('META:');
+  if (idx === -1) return { reply: text, meta: null };
+  const reply = text.slice(0, idx).trim();
+  const jsonPart = text.slice(idx + 5).trim().replace(/^```json\s*/i, '').replace(/```$/, '').trim();
+  try {
+    return { reply: reply || text, meta: JSON.parse(jsonPart) };
+  } catch (_) {
+    return { reply: reply || text, meta: null };
+  }
+}
+
+async function callGemini(contents, systemInstruction) {
+  if (!GEMINI_API_KEY) {
+    throw new Error('GEMINI_API_KEY manquante sur Render.');
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+      generationConfig: { temperature: 0.7, maxOutputTokens: 260 }
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `Gemini HTTP ${res.status}`);
+  }
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  if (!text) throw new Error('Réponse vide reçue de Gemini.');
+  return { text, model: GEMINI_MODEL };
+}
+
+function scheduleSaveStore() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      const payload = {
+        leads: Array.from(ownerLeads.entries()).slice(-1000),
+        takeovers: Array.from(humanTakeovers.values())
+      };
+      fs.writeFileSync(STORE_PATH, JSON.stringify(payload));
+    } catch (_) {}
+  }, 5000);
+  saveTimer.unref?.();
+}
 
 // Configuration haute capacité (10 000+ conversations actives en mémoire avec purge auto)
 const MAX_ACTIVE_CONVERSATIONS = Number(process.env.MAX_ACTIVE_CONVERSATIONS) || 12000;
